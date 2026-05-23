@@ -1,0 +1,160 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Fallback demo sin S3 Object Lambda. Expone dos vistas del mismo CSV en S3:
+  externa enmascarada e interna cruda, usando API Gateway + Lambda.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: object-lambda-fallback-demo
+  ExistingDataBucketName:
+    Type: String
+    Description: Bucket S3 donde existe Person.csv.
+  DataObjectKey:
+    Type: String
+    Default: Person.csv
+  LambdaMemorySize:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 10240
+  LambdaTimeout:
+    Type: Number
+    Default: 30
+    MinValue: 3
+    MaxValue: 900
+
+Globals:
+  Function:
+    Runtime: python3.10
+    Architectures:
+      - x86_64
+    Tracing: Active
+    Timeout: !Ref LambdaTimeout
+    MemorySize: !Ref LambdaMemorySize
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+        DATA_BUCKET: !Ref ExistingDataBucketName
+        DATA_KEY: !Ref DataObjectKey
+
+Resources:
+  CsvAccessApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub ${ProjectName}-api
+      StageName: v1
+      EndpointConfiguration: REGIONAL
+
+  CsvViewFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-csv-view
+      CodeUri: src/
+      Handler: api_handler.lambda_handler
+      Description: Devuelve vista externa enmascarada o interna cruda de Person.csv.
+      Policies:
+        - Statement:
+            - Sid: AllowReadCsvFromBucket
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource:
+                - !Sub arn:${AWS::Partition}:s3:::${ExistingDataBucketName}/${DataObjectKey}
+      Events:
+        ExternalMaskedRoute:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CsvAccessApi
+            Path: /external/person.csv
+            Method: get
+            Auth:
+              Authorizer: AWS_IAM
+        InternalRawRoute:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CsvAccessApi
+            Path: /internal/person.csv
+            Method: get
+            Auth:
+              Authorizer: AWS_IAM
+
+  ExternalApiCallerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-external-api-caller-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AllowOnlyExternalMaskedRoute
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowExternalEndpoint
+                Effect: Allow
+                Action:
+                  - execute-api:Invoke
+                Resource:
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${CsvAccessApi}/v1/GET/external/person.csv
+              - Sid: DenyInternalEndpoint
+                Effect: Deny
+                Action:
+                  - execute-api:Invoke
+                Resource:
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${CsvAccessApi}/v1/GET/internal/person.csv
+
+  InternalApiCallerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-internal-api-caller-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AllowOnlyInternalRawRoute
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowInternalEndpoint
+                Effect: Allow
+                Action:
+                  - execute-api:Invoke
+                Resource:
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${CsvAccessApi}/v1/GET/internal/person.csv
+              - Sid: DenyExternalEndpoint
+                Effect: Deny
+                Action:
+                  - execute-api:Invoke
+                Resource:
+                  - !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${CsvAccessApi}/v1/GET/external/person.csv
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL del API fallback.
+    Value: !Sub https://${CsvAccessApi}.execute-api.${AWS::Region}.amazonaws.com/v1
+
+  ExternalMaskedEndpoint:
+    Description: Endpoint externo enmascarado.
+    Value: !Sub https://${CsvAccessApi}.execute-api.${AWS::Region}.amazonaws.com/v1/external/person.csv
+
+  InternalRawEndpoint:
+    Description: Endpoint interno sin enmascarar.
+    Value: !Sub https://${CsvAccessApi}.execute-api.${AWS::Region}.amazonaws.com/v1/internal/person.csv
+
+  ExternalApiCallerRoleArn:
+    Description: Rol de demo para clientes externos.
+    Value: !GetAtt ExternalApiCallerRole.Arn
+
+  InternalApiCallerRoleArn:
+    Description: Rol de demo para clientes internos.
+    Value: !GetAtt InternalApiCallerRole.Arn

@@ -1,0 +1,213 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: |
+  Demo Amazon S3 Object Lambda con enmascaramiento de PII en archivo CSV (Person.csv) y acceso interno separado a datos crudos.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: object-lambda-demo
+    Description: Prefijo para nombrar recursos.
+  ExistingDataBucketName:
+    Type: String
+    Default: data-eng-verigc
+    Description: Nombre de un bucket S3 existente donde subiras Person.csv.
+  LambdaMemorySize:
+    Type: Number
+    Default: 128
+    MinValue: 128
+    MaxValue: 10240
+    Description: Memoria Lambda (MB).
+  LambdaTimeout:
+    Type: Number
+    Default: 30
+    MinValue: 3
+    MaxValue: 900
+    Description: Timeout Lambda (segundos).
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Tracing: Active
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+
+Resources:
+  MaskPersonCsvFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-mask-person-csv
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Description: Enmascara AddressLine1/AddressLine2 en respuestas GET de S3 Object
+        Lambda.
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Policies:
+        - Statement:
+            - Sid: AllowGetFromSupportingAccessPoint
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource:
+                - !Sub arn:${AWS::Partition}:s3:${AWS::Region}:${AWS::AccountId}:accesspoint/${SupportingAccessPoint}/object/*
+            - Sid: AllowWriteGetObjectResponse
+              Effect: Allow
+              Action:
+                - s3-object-lambda:WriteGetObjectResponse
+              Resource: '*'
+
+  SupportingAccessPoint:
+    Type: AWS::S3::AccessPoint
+    Properties:
+      Bucket: !Ref ExistingDataBucketName
+      Name: !Sub ${ProjectName}-support-ap
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  InternalRawAccessPoint:
+    Type: AWS::S3::AccessPoint
+    Properties:
+      Bucket: !Ref ExistingDataBucketName
+      Name: !Sub ${ProjectName}-internal-raw-ap
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ObjectLambdaAccessPoint:
+    Type: AWS::S3ObjectLambda::AccessPoint
+    Properties:
+      Name: !Sub ${ProjectName}-olap
+      ObjectLambdaConfiguration:
+        SupportingAccessPoint: !Sub arn:${AWS::Partition}:s3:${AWS::Region}:${AWS::AccountId}:accesspoint/${SupportingAccessPoint}
+        TransformationConfigurations:
+          - Actions:
+              - GetObject
+            ContentTransformation:
+              AwsLambda:
+                FunctionArn: !GetAtt MaskPersonCsvFunction.Arn
+
+  AllowObjectLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref MaskPersonCsvFunction
+      Action: lambda:InvokeFunction
+      Principal: s3-object-lambda.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:s3-object-lambda:${AWS::Region}:${AWS::AccountId}:accesspoint/${ObjectLambdaAccessPoint}
+
+  ExternalMaskedReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-external-masked-read-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AllowOnlyObjectLambdaGet
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowObjectLambdaRead
+                Effect: Allow
+                Action:
+                  - s3-object-lambda:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3-object-lambda:${AWS::Region}:${AWS::AccountId}:accesspoint/${ObjectLambdaAccessPoint}
+                  - !Sub arn:${AWS::Partition}:s3-object-lambda:${AWS::Region}:${AWS::AccountId}:accesspoint/${ObjectLambdaAccessPoint}/object/*
+              - Sid: ExplicitDenyInternalRawAp
+                Effect: Deny
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:${AWS::Region}:${AWS::AccountId}:accesspoint/${InternalRawAccessPoint}/object/*
+                  - !Sub arn:${AWS::Partition}:s3:${AWS::Region}:${AWS::AccountId}:accesspoint/${SupportingAccessPoint}/object/*
+
+  InternalRawReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-internal-raw-read-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AllowOnlyInternalRawApGet
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowInternalRawRead
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:${AWS::Region}:${AWS::AccountId}:accesspoint/${InternalRawAccessPoint}/object/*
+              - Sid: ExplicitDenyObjectLambdaAp
+                Effect: Deny
+                Action:
+                  - s3-object-lambda:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3-object-lambda:${AWS::Region}:${AWS::AccountId}:accesspoint/${ObjectLambdaAccessPoint}
+                  - !Sub arn:${AWS::Partition}:s3-object-lambda:${AWS::Region}:${AWS::AccountId}:accesspoint/${ObjectLambdaAccessPoint}/object/*
+
+  ObjectLambdaAccessPointPolicy:
+    Type: AWS::S3ObjectLambda::AccessPointPolicy
+    Properties:
+      ObjectLambdaAccessPoint: !Ref ObjectLambdaAccessPoint
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowExternalRoleRead
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt ExternalMaskedReadRole.Arn
+            Action:
+              - s3-object-lambda:GetObject
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3-object-lambda:${AWS::Region}:${AWS::AccountId}:accesspoint/${ObjectLambdaAccessPoint}
+              - !Sub arn:${AWS::Partition}:s3-object-lambda:${AWS::Region}:${AWS::AccountId}:accesspoint/${ObjectLambdaAccessPoint}/object/*
+
+Outputs:
+  ExistingDataBucketName:
+    Description: Bucket de datos (existente).
+    Value: !Ref ExistingDataBucketName
+
+  SupportingAccessPointAlias:
+    Description: Alias del Supporting Access Point (uso tecnico para Object Lambda,
+      no recomendado para consumidores).
+    Value: !GetAtt SupportingAccessPoint.Alias
+
+  InternalRawAccessPointAlias:
+    Description: Alias del Access Point para consumo interno de datos sin enmascarar.
+    Value: !GetAtt InternalRawAccessPoint.Alias
+
+  ObjectLambdaAccessPointAlias:
+    Description: Alias del Object Lambda Access Point.
+    Value: !GetAtt ObjectLambdaAccessPoint.Alias.Value
+
+  MaskPersonCsvFunctionName:
+    Description: Nombre de la funcion Lambda de transformacion.
+    Value: !Ref MaskPersonCsvFunction
+
+  ExternalMaskedReadRoleArn:
+    Description: Rol para consumidores externos (solo vista enmascarada via Object Lambda).
+    Value: !GetAtt ExternalMaskedReadRole.Arn
+
+  InternalRawReadRoleArn:
+    Description: Rol para consumidores internos (solo vista original via Internal
+      Raw Access Point).
+    Value: !GetAtt InternalRawReadRole.Arn
